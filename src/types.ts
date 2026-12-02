@@ -177,6 +177,7 @@ export type ResumeLauncher =
  * - `no-session`: its route ended without an exact session; reconnect a pane.
  * - `no-launcher`: an exact session exists, but no registered launcher of that
  *   harness holds it.
+ * - `no-workspace`: an exact session exists, but its workspace is not open.
  * - `unsupported`: its harness cannot resume a session by id.
  */
 export type ResumeState =
@@ -184,6 +185,7 @@ export type ResumeState =
   | { kind: "resumable"; harness: string; sessionId: string; launcher: ResumeLauncher }
   | { kind: "no-session" }
   | { kind: "no-launcher"; harness: string }
+  | { kind: "no-workspace" }
   | { kind: "unsupported"; harness: string | null };
 
 /** An exact session recorded for an identity's last terminal. */

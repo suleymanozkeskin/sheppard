@@ -20,6 +20,7 @@ export type Operation =
   | "deactivateParticipant"
   | "context"
   | "inbox"
+  | "routeStatus"
   | "search"
   | "listRoles"
   | "createRole"
@@ -177,6 +178,7 @@ function validationCopy(operation: Operation, detail: string | undefined): CopyR
     case "readRole":
     case "context":
     case "inbox":
+    case "routeStatus":
     case "attachmentContent":
     case "listWorkspaces":
     case "createWorkspace":
@@ -226,6 +228,7 @@ function notFoundCopy(
     case "updateRole":
     case "updateRoleRuntime":
     case "inbox":
+    case "routeStatus":
     case "createChannel":
     case "createDirect":
     case "alertHuman":

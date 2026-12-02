@@ -34,6 +34,7 @@ import {
 } from "./format";
 import { CliHerdr, type HerdrPort } from "./herdr";
 import type { JsonValue } from "./json";
+import type { RouteStatusReport } from "./route-status";
 import { startHub } from "./server";
 import type {
   AddedMember,
@@ -75,6 +76,8 @@ const USAGE = `msgr — a messenger for agents running inside herdr
   msgr models                             list model and effort names per harness
   msgr models refresh [launcher]          refresh device model catalogues
   msgr seen <channel>                     show member cursors and route state
+  msgr whoami                             show this caller's handle and route
+  msgr status                             show this caller's handle and route
   msgr members <channel>                  who is in a channel
   msgr members add <channel> <handle>     add a participant
   msgr members remove <channel> <handle>  remove a participant
@@ -1317,6 +1320,28 @@ async function commandSeen(context: Context): Promise<number> {
   });
 }
 
+async function commandRouteStatus(context: Context): Promise<number> {
+  const reported = await context.client.routeStatus<RouteStatusReport>();
+  return reported.match({
+    ok: (report) =>
+      context.json
+        ? emit(context, [jsonOf(report)])
+        : emit(context, renderRouteStatus(report)),
+    err: (error) => report(context, error),
+  });
+}
+
+function renderRouteStatus(report: RouteStatusReport): string[] {
+  return [
+    `handle: ${report.handle ?? "(none)"}`,
+    `route: ${report.routeState}`,
+    `pane: ${report.storedPaneId ?? "(none)"}`,
+    `terminal: ${report.storedTerminalId ?? "(none)"}`,
+    `current pane: ${report.currentPaneId ?? "(none)"}`,
+    `current terminal: ${report.currentTerminalId ?? "(none)"}`,
+  ];
+}
+
 async function commandParticipants(context: Context): Promise<number> {
   const action = context.args.positional[1];
   const handle = context.args.positional[2];
@@ -1351,7 +1376,13 @@ export async function runCli(deps: CliDeps): Promise<number> {
   }
 
   // `serve` starts the hub in this process and needs no client of its own.
+  // `--help` must stop before that start. A hub started from an agent shell
+  // ends when that shell ends.
   if (command === "serve") {
+    if (args.flags.has("help")) {
+      deps.write(USAGE);
+      return EXIT_OK;
+    }
     const context: Context = {
       deps,
       args,
@@ -1431,6 +1462,9 @@ export async function runCli(deps: CliDeps): Promise<number> {
       return commandMembers(context);
     case "seen":
       return commandSeen(context);
+    case "whoami":
+    case "status":
+      return commandRouteStatus(context);
     case "participants":
       return commandParticipants(context);
     default:

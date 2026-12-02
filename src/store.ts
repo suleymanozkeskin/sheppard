@@ -47,6 +47,8 @@ import { hashToken, mintToken } from "./tokens";
 import type { UnrecognizedReason } from "./blocked-dialog";
 import { isObject, isString, type JsonValue } from "./json";
 import type { ModelConfig, RoleConfig } from "./config";
+import type { AgentSessionReference } from "./herdr";
+import { STALE_PANE_READ_LIMIT, type EndedAgent, type EndedPaneListing } from "./reconnect";
 import type {
   AddedMember,
   AgentChannelMembership,
@@ -97,6 +99,26 @@ export type PaneIdentity =
   | Readonly<{ kind: "mismatch" }>;
 
 const PANE_IDENTITY_CANDIDATE_LIMIT = 2;
+
+/**
+ * The stale identity whose recorded harness session a pane now runs.
+ * `none` means no stale identity recorded that session. `ambiguous` means two
+ * or more did, so the hub picks none of them.
+ */
+export type SessionIdentity =
+  | Readonly<{ kind: "matched"; participant: Readonly<Participant> }>
+  | Readonly<{ kind: "none" }>
+  | Readonly<{ kind: "ambiguous" }>;
+
+/** The column a herdr session reference matches. Both clauses are fixed SQL, not request text. */
+function sessionMatch(reference: AgentSessionReference) {
+  switch (reference.kind) {
+    case "id":
+      return { clause: "sm.session_id = $reference", value: reference.id };
+    case "path":
+      return { clause: "sm.session_path = $reference", value: reference.path };
+  }
+}
 
 /**
  * Column types narrower than TEXT are sound because the schema CHECK
@@ -1110,6 +1132,173 @@ export class Store {
       )
       .get({ participantId, terminalId, paneId });
     return changed !== null;
+  }
+
+  /**
+   * Binds a stale identity to the live pane that already records that pane id.
+   *
+   * The terminal may be new. The stored pane id must still be this pane.
+   * `last_seen_at` stays untouched. An active owner of the terminal blocks the
+   * write. Returns whether the route moved.
+   */
+  adoptEndedPane(
+    participantId: number,
+    terminalId: string,
+    paneId: string,
+    occupantAgent: string,
+  ): boolean {
+    const changed = this.db
+      .query<
+        { handle: string },
+        { participantId: number; terminalId: string; paneId: string; occupantAgent: string }
+      >(
+        `UPDATE participants
+            SET terminal_id = $terminalId, pane_id = $paneId, route_state = 'active'
+          WHERE id = $participantId
+            AND kind = 'agent'
+            AND deactivated = 0
+            AND route_state = 'stale'
+            AND pane_id = $paneId
+            AND occupant_agent = $occupantAgent
+            AND NOT EXISTS (
+              SELECT 1 FROM participants AS holder
+               WHERE holder.terminal_id = $terminalId
+                 AND holder.route_state = 'active'
+                 AND holder.deactivated = 0
+                 AND holder.id != $participantId
+            )
+          RETURNING handle`,
+      )
+      .get({ participantId, terminalId, paneId, occupantAgent });
+    return changed !== null;
+  }
+
+  /**
+   * Stale agent identities last routed to this pane with this occupant.
+   * The read stops at `STALE_PANE_READ_LIMIT`. One more row is `bounded`,
+   * which is not a unique match. This changes nothing.
+   */
+  endedAgentsForPane(paneId: string, occupantAgent: string): EndedPaneListing {
+    const rows = this.db
+      .query<
+        { id: number; handle: string; pane_id: string; occupant_agent: string; terminal_id: string },
+        { paneId: string; occupantAgent: string; limit: number }
+      >(
+        `SELECT id, handle, pane_id, occupant_agent, terminal_id
+           FROM participants
+          WHERE kind = 'agent' AND deactivated = 0 AND route_state = 'stale'
+            AND pane_id = $paneId AND occupant_agent = $occupantAgent
+            AND terminal_id IS NOT NULL
+          LIMIT $limit`,
+      )
+      .all({ paneId, occupantAgent, limit: STALE_PANE_READ_LIMIT + 1 });
+    if (rows.length > STALE_PANE_READ_LIMIT) return { kind: "bounded" };
+    const agents: EndedAgent[] = rows.map((row) => ({
+      id: row.id,
+      handle: row.handle,
+      paneId: row.pane_id,
+      occupantAgent: row.occupant_agent,
+      terminalId: row.terminal_id,
+    }));
+    return { kind: "listed", agents };
+  }
+
+  /**
+   * Finds the stale agent identity whose exact session mapping names this
+   * harness session. A reference by id matches the mapped session id. A
+   * reference by path matches the mapped session file.
+   *
+   * Only exact mappings count. Reads at most two rows and changes nothing.
+   */
+  staleIdentityForSession(harness: string, reference: AgentSessionReference): SessionIdentity {
+    const match = sessionMatch(reference);
+    const rows = this.db
+      .query<ParticipantRow, { harness: string; reference: string; limit: number }>(
+        `SELECT p.* FROM participants p
+           JOIN session_mappings sm ON sm.terminal_id = p.terminal_id
+          WHERE p.kind = 'agent' AND p.deactivated = 0 AND p.route_state = 'stale'
+            AND p.occupant_agent = $harness
+            AND sm.confidence = 'exact' AND sm.harness = $harness
+            AND ${match.clause}
+          LIMIT $limit`,
+      )
+      .all({ harness, reference: match.value, limit: PANE_IDENTITY_CANDIDATE_LIMIT });
+    if (rows.length === 0) return Object.freeze({ kind: "none" });
+    if (rows.length > 1) return Object.freeze({ kind: "ambiguous" });
+    const row = rows[0];
+    if (row === undefined) panic("Session identity query returned one row without a participant");
+    return Object.freeze({ kind: "matched", participant: Object.freeze(toParticipant(row)) });
+  }
+
+  /**
+   * Moves a stale route to the terminal that now runs its harness session, and
+   * carries the session mapping to that terminal.
+   *
+   * The move happens only while the route is still stale and no other active
+   * route holds the terminal. Memberships, cursors, and `last_seen_at` stay
+   * unchanged. Returns whether the route moved. A refused move changes nothing.
+   */
+  moveStaleRouteToTerminal(participantId: number, route: Route): boolean {
+    return this.tx(() => this.moveStaleRouteInTransaction(participantId, route));
+  }
+
+  private moveStaleRouteInTransaction(participantId: number, route: Route): boolean {
+    const previous = this.db
+      .query<{ terminal_id: string | null }, { participantId: number }>(
+        `SELECT terminal_id FROM participants WHERE id = $participantId`,
+      )
+      .get({ participantId });
+    const moved = this.db
+      .query<{ id: number }, {
+        participantId: number;
+        terminalId: string;
+        paneId: string;
+        occupantAgent: string | null;
+      }>(
+        `UPDATE participants
+            SET terminal_id = $terminalId, pane_id = $paneId,
+                occupant_agent = $occupantAgent, route_state = 'active'
+          WHERE id = $participantId
+            AND kind = 'agent'
+            AND deactivated = 0
+            AND route_state = 'stale'
+            AND NOT EXISTS (
+              SELECT 1 FROM participants AS holder
+               WHERE holder.terminal_id = $terminalId
+                 AND holder.route_state = 'active'
+                 AND holder.deactivated = 0
+                 AND holder.id != $participantId
+            )
+          RETURNING id`,
+      )
+      .get({
+        participantId,
+        terminalId: route.terminalId,
+        paneId: route.paneId,
+        occupantAgent: route.occupantAgent,
+      });
+    if (moved === null) return false;
+    const from = previous?.terminal_id ?? null;
+    if (from !== null && from !== route.terminalId) this.copySessionMapping(from, route.terminalId);
+    return true;
+  }
+
+  private copySessionMapping(from: string, to: string): void {
+    this.db
+      .query<never, { from: string; to: string; resolvedAt: string }>(
+        `INSERT INTO session_mappings
+           (terminal_id, harness, session_id, session_path, confidence, cwd, resolved_at)
+         SELECT $to, harness, session_id, session_path, confidence, cwd, $resolvedAt
+           FROM session_mappings WHERE terminal_id = $from
+         ON CONFLICT (terminal_id) DO UPDATE SET
+           harness = excluded.harness,
+           session_id = excluded.session_id,
+           session_path = excluded.session_path,
+           confidence = excluded.confidence,
+           cwd = excluded.cwd,
+           resolved_at = excluded.resolved_at`,
+      )
+      .run({ from, to, resolvedAt: new Date().toISOString() });
   }
 
   /** Records an authenticated request without changing the participant route. */

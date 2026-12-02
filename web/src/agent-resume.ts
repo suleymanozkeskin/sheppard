@@ -23,6 +23,8 @@ export function resumeNote(resume: ResumeState): ResumeNote {
       return { kind: "hint", text: "No recorded session. Reconnect the pane, or confirm its session on the Session tab." }
     case "no-launcher":
       return { kind: "hint", text: `No registered ${resume.harness} launcher holds this session. Add a launcher for its profile.` }
+    case "no-workspace":
+      return { kind: "hint", text: "The workspace for this session is closed." }
     case "unsupported":
       return {
         kind: "hint",
@@ -67,6 +69,7 @@ export function planResumeAll(agents: readonly ResumableAgent[]): ResumePlan {
       case "connected":
       case "no-session":
       case "no-launcher":
+      case "no-workspace":
       case "unsupported":
         break
     }

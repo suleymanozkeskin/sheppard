@@ -14,6 +14,7 @@
 
 import { Result, TaggedError } from "better-result";
 import {
+  HANDLE_HEADER,
   HERDR_SOCKET_HEADER,
   OCCUPANT_HEADER,
   PANE_HEADER,
@@ -72,6 +73,15 @@ export function identityMissing(boundHandle: string | null = null): IdentityMiss
       "  msgr provision <handle>\n" +
       "  msgr spawn <handle> -- <command...>",
   });
+}
+
+function operatorMustReconnect(paneId: string, handle: string | null, pageUrl: string): string {
+  const pane = escapeForTerminal(paneId);
+  const page = escapeForTerminal(pageUrl);
+  const target = handle === null || handle.length === 0
+    ? `pane ${pane}`
+    : `pane ${pane} to handle ${escapeForTerminal(handle)}`;
+  return `Cannot verify the identity for pane "${pane}". The operator must reconnect ${target} in the Sheppard page: ${page}`;
 }
 
 function causeFromCode(code: string): Cause | null {
@@ -140,6 +150,7 @@ function fallback404(operation: Operation): Cause {
     case "listDirect":
     case "listParticipants":
     case "inbox":
+    case "routeStatus":
     case "search":
     case "uploadFile":
       return "NotFound";
@@ -176,6 +187,7 @@ function fallbackCause(operation: Operation, status: number): Cause {
         case "alertHuman":
         case "createWorkspace":
         case "inbox":
+        case "routeStatus":
         case "joinChannel":
         case "listChannels":
         case "listDirect":
@@ -319,6 +331,7 @@ export class HubClient {
         return Result.err(identityMissing(this.boundHandle));
       }
       headers.set(CONTROL_TOKEN_HEADER, this.localControlToken);
+      if (this.boundHandle !== null) headers.set(HANDLE_HEADER, this.boundHandle);
     }
 
     if (this.route !== null) {
@@ -348,6 +361,15 @@ export class HubClient {
     return Result.ok(headers);
   }
 
+  private applyRouteHeaders(headers: Headers): void {
+    if (this.boundHandle !== null) headers.set(HANDLE_HEADER, this.boundHandle);
+    if (this.route === null) return;
+    headers.set(TERMINAL_HEADER, this.route.terminalId);
+    headers.set(PANE_HEADER, this.route.paneId);
+    if (this.herdrSocketPath !== null) headers.set(HERDR_SOCKET_HEADER, this.herdrSocketPath);
+    if (this.route.occupantAgent !== null) headers.set(OCCUPANT_HEADER, this.route.occupantAgent);
+  }
+
   private async send<T>(
     operation: Operation,
     path: string,
@@ -369,11 +391,15 @@ export class HubClient {
     const response = responded.value;
     if (!response.ok) {
       const failure = refusalFrom(response.status, await response.text(), operation);
-      if (response.status === 401 && headers.has(PANE_HEADER) && this.route !== null && headers.has(CONTROL_TOKEN_HEADER)) {
+      if (
+        operation !== "routeStatus" &&
+        response.status === 401 &&
+        headers.has(PANE_HEADER) &&
+        this.route !== null &&
+        headers.has(CONTROL_TOKEN_HEADER)
+      ) {
         return Result.err(new IdentityUnavailable({
-          message: `Cannot verify the identity for pane "${escapeForTerminal(this.route.paneId)}": ` +
-            "the stored route does not identify one matching agent. " +
-            "Reconnect the existing agent in Sheppard, then retry.",
+          message: operatorMustReconnect(this.route.paneId, this.boundHandle, this.baseUrl),
         }));
       }
       return Result.err(failure);
@@ -395,6 +421,14 @@ export class HubClient {
     const headers = this.headers(authenticated);
     if (headers.isErr()) return headers;
     return this.send<T>(operation, path, { method: "GET" }, headers.value);
+  }
+
+  /** Reads this pane's stored route. A stale route is still reported. */
+  async routeStatus<T>(): Promise<Result<T, ClientError>> {
+    const headers = this.localControlHeaders();
+    if (headers.isErr()) return headers;
+    this.applyRouteHeaders(headers.value);
+    return this.send<T>("routeStatus", "/api/route-status", { method: "GET" }, headers.value);
   }
 
   async controlGet<T>(

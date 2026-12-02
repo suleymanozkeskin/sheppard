@@ -99,6 +99,21 @@ describe("resume endpoint", () => {
     expect(listed).toMatchObject({ agents: [{ handle: "worker" }] });
   });
 
+  test("omits an identity whose workspace is closed", async () => {
+    const hub = testHub();
+    const operator = await operatorAuth(hub);
+    const { worker } = endedWorker(hub);
+    hub.hub.store.bindRoute(worker.id, { terminalId: "term-old", paneId: "w9:p1", occupantAgent: "claude" });
+    hub.hub.store.markRouteStale(worker.id);
+
+    const listed = await (await hub.get("/api/resumable-agents", operator)).json();
+    expect(listed).toEqual({ agents: [] });
+    const detail = await (await hub.get("/api/agents/worker", operator)).json();
+    expect(detail.resume).toEqual({ kind: "no-workspace" });
+    const response = await hub.post("/api/agents/worker/resume", {}, operator);
+    expect(response.status).toBe(400);
+  });
+
   test("starts the session again in a new pane and binds the identity to it", async () => {
     const hub = testHub();
     const operator = await operatorAuth(hub);

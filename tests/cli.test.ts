@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeHerdr } from "../src/herdr";
+import { HerdrTopology } from "../src/topology";
 import { validKeepAwakeLimits } from "../src/validate";
 import { type CliHarness, type HarnessOptions, provisionAgent, startCliHub } from "./cli-support";
 
@@ -41,6 +42,14 @@ describe("usage", () => {
     const outcome = await harness.run(["help"]);
     expect(outcome.code).toBe(0);
     expect(outcome.out).toContain("msgr read --all");
+  });
+
+  test("prints usage for serve --help and does not start a hub", async () => {
+    const harness = hub();
+    const outcome = await harness.run(["serve", "--help"]);
+    expect(outcome.code).toBe(0);
+    expect(outcome.out).toContain("msgr serve");
+    expect(outcome.out).not.toContain("listening");
   });
 
   test("rejects an unknown command", async () => {
@@ -318,6 +327,135 @@ describe("identity", () => {
     expect(outcome.code).toBe(0);
     expect(outcome.out).toBe("No channels joined. Run: msgr join <channel>");
     expect(outcome.err).toBe("");
+  });
+
+  test("whoami prints a stale route and leaves it stale", async () => {
+    const herdrSocketPath = "/tmp/msgr-cli-whoami.sock";
+    const harness = hub({ herdrSocketPath });
+    const token = await provisionAgent(harness, "horsies-lead");
+    const participant = harness.hub.store.findByToken(token);
+    expect(participant).not.toBeNull();
+    harness.hub.store.bindRoute(participant!.id, {
+      terminalId: "term-old",
+      paneId: "w2T:pG",
+      occupantAgent: "claude",
+    });
+    harness.hub.store.markRouteStale(participant!.id);
+    const herdr = new FakeHerdr().withPane({
+      terminalId: "term-new",
+      paneId: "w2T:pG",
+      agent: "claude",
+    });
+
+    const outcome = await harness.run(["whoami"], { herdr, herdrSocketPath, handle: "horsies-lead" });
+
+    expect(outcome.code).toBe(0);
+    expect(outcome.out).toContain("handle: horsies-lead");
+    expect(outcome.out).toContain("route: stale");
+    expect(outcome.out).toContain("pane: w2T:pG");
+    expect(outcome.out).toContain("terminal: term-old");
+    expect(outcome.out).toContain("current terminal: term-new");
+    expect(harness.hub.store.findByHandle("horsies-lead")?.routeState).toBe("stale");
+  });
+
+  test("status prints the same route report", async () => {
+    const herdrSocketPath = "/tmp/msgr-cli-status.sock";
+    const harness = hub({ herdrSocketPath });
+    const token = await provisionAgent(harness, "agy");
+    const participant = harness.hub.store.findByToken(token);
+    expect(participant).not.toBeNull();
+    harness.hub.store.bindRoute(participant!.id, {
+      terminalId: "term-old",
+      paneId: "w2T:p17",
+      occupantAgent: "agy",
+    });
+    harness.hub.store.markRouteStale(participant!.id);
+    const herdr = new FakeHerdr().withPane({
+      terminalId: "term-new",
+      paneId: "w2T:p17",
+      agent: "agy",
+    });
+
+    const outcome = await harness.run(["status"], { herdr, herdrSocketPath, handle: "agy" });
+
+    expect(outcome.code).toBe(0);
+    expect(outcome.out).toContain("handle: agy");
+    expect(outcome.out).toContain("route: stale");
+    expect(outcome.out).toContain("current pane: w2T:p17");
+  });
+
+  test("a pane-id identity is active after topology refresh and the next command records the session", async () => {
+    const herdrSocketPath = "/tmp/msgr-cli-reconnect.sock";
+    const harness = hub({ herdrSocketPath });
+    const token = await provisionAgent(harness, "horsies-lead");
+    const participant = harness.hub.store.findByToken(token);
+    expect(participant).not.toBeNull();
+    harness.hub.store.bindRoute(participant!.id, {
+      terminalId: "term-old",
+      paneId: "w2T:pG",
+      occupantAgent: "claude",
+    });
+    harness.hub.store.markRouteStale(participant!.id);
+    const herdr = new FakeHerdr().withPane({
+      terminalId: "term-new",
+      paneId: "w2T:pG",
+      agent: "claude",
+      cwd: "/work/task-lib",
+      agentSession: {
+        kind: "reported",
+        agent: "claude",
+        reference: { kind: "id", id: "7b56058d-af55-4421-9476-7da75f8311ac" },
+      },
+    });
+    harness.hub.herdr = herdr;
+    harness.hub.topology = new HerdrTopology({
+      herdr,
+      store: harness.hub.store,
+      onChange: () => undefined,
+    });
+
+    await harness.hub.topology.refresh();
+
+    expect(harness.hub.store.findByHandle("horsies-lead")).toMatchObject({
+      routeState: "active",
+      terminalId: "term-new",
+      paneId: "w2T:pG",
+    });
+    const outcome = await harness.run(["inbox"], { herdr, herdrSocketPath, handle: "horsies-lead" });
+    expect(outcome.code).toBe(0);
+    expect(harness.hub.store.findSessionMapping("term-new")).toMatchObject({
+      session_id: "7b56058d-af55-4421-9476-7da75f8311ac",
+      harness: "claude",
+      confidence: "exact",
+      cwd: "/work/task-lib",
+    });
+  });
+
+  test("a stale pane tells the operator to reconnect when the live set is unknown", async () => {
+    const herdrSocketPath = "/tmp/msgr-cli-operator.sock";
+    const harness = hub({ herdrSocketPath });
+    const token = await provisionAgent(harness, "horsies-lead");
+    const participant = harness.hub.store.findByToken(token);
+    expect(participant).not.toBeNull();
+    harness.hub.store.bindRoute(participant!.id, {
+      terminalId: "term-old",
+      paneId: "w2T:pG",
+      occupantAgent: "claude",
+    });
+    harness.hub.store.markRouteStale(participant!.id);
+    const herdr = new FakeHerdr().withPane({
+      terminalId: "term-new",
+      paneId: "w2T:pG",
+      agent: "claude",
+    });
+
+    const outcome = await harness.run(["inbox"], { herdr, herdrSocketPath, handle: "horsies-lead" });
+
+    expect(outcome.code).toBe(1);
+    expect(outcome.err).toContain("The operator must reconnect pane w2T:pG to handle horsies-lead");
+    expect(outcome.err).toContain(harness.url);
+    expect(outcome.err).not.toContain("Reconnect the existing agent");
+    expect(harness.hub.store.findByHandle("horsies-lead")?.routeState).toBe("stale");
   });
 
   test("a token that was never issued is refused", async () => {

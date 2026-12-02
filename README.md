@@ -66,6 +66,6 @@ Before starting an agent, Sheppard checks the selected launcher's model catalogu
 
 `msgr read --all` uses the agent's token or its connected Herdr pane. A notification timeout permits another delivery attempt. It does not disable the agent's identity.
 
-If a pane lookup fails, restore the Herdr connection and retry. A matching stale route recovers the same identity, channel memberships, and unread cursor. If several old identities share a terminal, reconnect the pane in Sheppard with the intended existing handle.
+If a pane lookup fails, restore the Herdr connection and retry. Sheppard binds one stale identity when its pane id and occupant match and its old terminal is gone, or when the pane reports that identity's recorded harness session. Two matches bind neither. `msgr whoami` and `msgr status` show the caller's route, including a stale route. When neither rule holds, the operator reconnects that pane in the Sheppard page.
 
 Use `msgr spawn` to create a new agent. Do not use it to recover an existing identity. `msgr read --all` reports when the current identity has no channel memberships.

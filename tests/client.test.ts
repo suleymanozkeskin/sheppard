@@ -115,6 +115,33 @@ describe("pane-scoped hub client identity", () => {
     expect(received?.get("x-msgr-pane-id")).toBe("w1:p1");
     expect(received?.get("x-msgr-occupant")).toBe("codex");
     expect(received?.get("x-msgr-herdr-socket-path")).toBe("/tmp/herdr.sock");
+    expect(received?.get("x-msgr-handle")).toBe("lead-2");
+  });
+
+  test("tells the operator to reconnect the pane when the route does not match", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("unauthorized", { status: 401 }),
+    });
+    servers.push(server);
+    const paneClient = new HubClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      token: null,
+      localControlToken: "local-control",
+      route: { terminalId: "term-new", paneId: "w2T:pG", occupantAgent: "claude" },
+      herdrSocketPath: "/tmp/herdr.sock",
+      boundHandle: "horsies-lead",
+    });
+
+    const result = await paneClient.get("inbox", "/api/inbox", true);
+
+    expect(result.isErr()).toBe(true);
+    if (result.isErr() && IdentityUnavailable.is(result.error)) {
+      expect(result.error.message).toContain("The operator must reconnect pane w2T:pG to handle horsies-lead");
+      expect(result.error.message).toContain(`http://127.0.0.1:${server.port}`);
+      expect(result.error.message).not.toContain("Reconnect the existing agent");
+    }
   });
 
   test("does not claim a pane identity when any required value is absent", () => {

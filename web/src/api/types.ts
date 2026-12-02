@@ -125,6 +125,7 @@ export type ResumeState =
   | { kind: "resumable"; harness: string; sessionId: string; launcher: ResumeLauncher }
   | { kind: "no-session" }
   | { kind: "no-launcher"; harness: string }
+  | { kind: "no-workspace" }
   | { kind: "unsupported"; harness: string | null }
 
 export interface ResumableAgent {

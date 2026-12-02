@@ -39,6 +39,7 @@ import {
 } from "./errors";
 import type { ServerConfig } from "./config";
 import {
+  HANDLE_HEADER,
   HERDR_SOCKET_HEADER,
   HOST,
   OCCUPANT_HEADER,
@@ -47,9 +48,10 @@ import {
   TOKEN_COOKIE,
   TOKEN_HEADER,
 } from "./config";
+import { proofForHandle } from "./reconnect";
 import type { Store } from "./store";
 import type { Participant, Route } from "./types";
-import { validStoredText } from "./validate";
+import { validName, validStoredText } from "./validate";
 import { type RequestChannel, remoteRefusalMessage } from "./remote";
 
 export type ApiError =
@@ -297,9 +299,9 @@ export function routeFromHeaders(request: Request): Result<Route | null, Validat
 /**
  * Authenticates and, for a caller running inside a pane, re-binds its route.
  * A token or the local control credential with an exact route identifies the
- * caller. Pane recovery requires one identity and does not transfer membership
- * or cursors. Failed authentication changes nothing; retry requires valid
- * credentials and a matching route.
+ * caller. When that route misses, the same credential plus the exact handle
+ * can adopt the one stale identity for that pane id. That adopt does not stamp
+ * `last_seen_at`. Failed authentication changes nothing.
  */
 export function authenticate(
   request: Request,
@@ -307,6 +309,7 @@ export function authenticate(
   herdrSocketPath: string | null,
   allowPaneIdentity: boolean,
   channel: RequestChannel,
+  liveTerminalIds: ReadonlySet<string> | null = null,
 ): Result<Participant, Unauthorized | HerdrSessionMismatch | ValidationFailed> {
   switch (channel.kind) {
     case "refused":
@@ -329,6 +332,7 @@ export function authenticate(
     const identity = store.identityForRoute(route.value);
     switch (identity.kind) {
       case "missing":
+        return adoptProvenPane(request, store, route.value, liveTerminalIds);
       case "ambiguous":
       case "mismatch":
         return Result.err(unauthorized());
@@ -358,6 +362,72 @@ export function authenticate(
   }
   store.markSeen(participant.id);
   return Result.ok(participant);
+}
+
+type ProvenAdopt =
+  | { readonly kind: "adopted"; readonly participant: Participant }
+  | { readonly kind: "none" };
+
+/**
+ * Adopts the one stale identity for this pane when the caller names that handle.
+ * The current terminal must be in the live set, and the recorded terminal must
+ * not be. This does not stamp `last_seen_at`. A miss changes nothing.
+ */
+function adoptProvenPane(
+  request: Request,
+  store: Store,
+  route: Route,
+  liveTerminalIds: ReadonlySet<string> | null,
+): Result<Participant, Unauthorized> {
+  const adopted = provenAdopt(request, store, route, liveTerminalIds);
+  switch (adopted.kind) {
+    case "none":
+      return Result.err(unauthorized());
+    case "adopted":
+      return Result.ok(adopted.participant);
+  }
+}
+
+function provenAdopt(
+  request: Request,
+  store: Store,
+  route: Route,
+  liveTerminalIds: ReadonlySet<string> | null,
+): ProvenAdopt {
+  if (liveTerminalIds === null || route.occupantAgent === null) return { kind: "none" };
+  const handle = provenHandle(request);
+  if (handle === null) return { kind: "none" };
+  const listed = store.endedAgentsForPane(route.paneId, route.occupantAgent);
+  switch (listed.kind) {
+    case "bounded":
+      return { kind: "none" };
+    case "listed":
+      break;
+  }
+  const proof = proofForHandle(
+    listed.agents,
+    { paneId: route.paneId, terminalId: route.terminalId, agent: route.occupantAgent },
+    handle,
+    liveTerminalIds,
+  );
+  switch (proof.kind) {
+    case "none":
+      return { kind: "none" };
+    case "adopt":
+      break;
+  }
+  const moved = store.adoptEndedPane(proof.agent.id, route.terminalId, route.paneId, route.occupantAgent);
+  if (!moved) return { kind: "none" };
+  const rebound = store.findById(proof.agent.id);
+  if (rebound === null) panic("Adopted pane identity disappeared during route binding");
+  return { kind: "adopted", participant: rebound };
+}
+
+function provenHandle(request: Request): string | null {
+  const header = request.headers.get(HANDLE_HEADER);
+  if (header === null) return null;
+  const valid = validName(header, HANDLE_HEADER);
+  return valid.isOk() ? valid.value : null;
 }
 
 /** The remote session cookie is sent over HTTPS only. */

@@ -6,13 +6,17 @@ import {
   type PaneInfo,
 } from "./herdr";
 import { occupantChanged } from "./notifier";
+import { type EndedAgent, type ReconnectPane, planPaneReconnects } from "./reconnect";
+import { recoverSessions } from "./route-recovery";
 import type { Store } from "./store";
-import type { HerdrPaneView, HerdrTopologySnapshot } from "./types";
+import type { EndedIdentity, HerdrPaneView, HerdrTopologySnapshot } from "./types";
 
 export interface HerdrTopologyOptions {
   herdr: HerdrPort;
   store: Store;
   onChange: (snapshot: HerdrTopologySnapshot) => void;
+  /** Runs after a refresh changes a participant route. */
+  onRoutesChanged?: () => void;
 }
 
 const HERDR_SUBSCRIPTION_RETRY_MS = 5_000;
@@ -32,6 +36,7 @@ export class HerdrTopology {
   private readonly herdr: HerdrPort;
   private readonly store: Store;
   private readonly onChange: (snapshot: HerdrTopologySnapshot) => void;
+  private readonly onRoutesChanged: (() => void) | null;
   private current: HerdrTopologySnapshot = { workspaces: [] };
   private currentPanes: readonly PaneInfo[] = [];
   private serialized = JSON.stringify(this.current);
@@ -46,6 +51,7 @@ export class HerdrTopology {
     this.herdr = options.herdr;
     this.store = options.store;
     this.onChange = options.onChange;
+    this.onRoutesChanged = options.onRoutesChanged ?? null;
   }
 
   snapshot(): HerdrTopologySnapshot {
@@ -179,8 +185,7 @@ export class HerdrTopology {
 
     this.currentPanes = [...panes.value];
 
-    this.reconcileStaleRoutes(panes.value);
-    this.store.endRoutesWithoutTerminal(new Set(panes.value.map((pane) => pane.terminalId)));
+    this.repairRoutes(panes.value);
 
     const viewForPane = (pane: PaneInfo): HerdrPaneView => {
       const routedParticipant = this.store.agentRouteForTerminal(pane.terminalId);
@@ -205,10 +210,7 @@ export class HerdrTopology {
         participant: participant?.handle ?? null,
         participantRouteState: participant?.routeState ?? null,
         role,
-        previousIdentity:
-          participant === null && pane.agent !== null
-            ? this.store.endedIdentityForPane(pane.paneId, pane.agent)
-            : { kind: "none" },
+        previousIdentity: this.previousIdentity(pane, participant),
       };
     };
 
@@ -253,11 +255,28 @@ export class HerdrTopology {
   }
 
   /**
+   * Restores ended routes from the live pane list, then tells subscribers.
+   * Same-terminal healing runs before routes whose terminals are gone are
+   * marked stale, so a live terminal is not ended and then adopted.
+   * A recorded harness session is applied before the pane-id rule. The pane-id
+   * rule then binds an identity that has no recorded session.
+   */
+  private repairRoutes(panes: readonly PaneInfo[]): void {
+    const reconciled = this.reconcileStaleRoutes(panes);
+    const ended = this.store.endRoutesWithoutTerminal(new Set(panes.map((pane) => pane.terminalId)));
+    const moved = recoverSessions(this.store, panes);
+    const adopted = this.reconnectEndedPanes(panes);
+    if (reconciled || ended.length > 0 || moved || adopted) this.onRoutesChanged?.();
+  }
+
+  /**
    * Restores a unique stale identity when its terminal has a matching occupant.
    * Active owners and ambiguous stale identities prevent recovery. A pane move
    * updates the public pane ID. Memberships, cursors, and last seen stay unchanged.
+   * Returns whether a route moved.
    */
-  private reconcileStaleRoutes(panes: readonly PaneInfo[]): void {
+  private reconcileStaleRoutes(panes: readonly PaneInfo[]): boolean {
+    let changed = false;
     for (const route of this.store.staleRoutedParticipants()) {
       if (route.terminalId === null || route.paneId === null) continue;
       const pane = panes.find((candidate) => candidate.terminalId === route.terminalId);
@@ -266,8 +285,62 @@ export class HerdrTopology {
         terminalId: route.terminalId, paneId: route.paneId, occupantAgent: pane.agent,
       });
       if (identity.kind !== "matched" || identity.participant.id !== route.id) continue;
-      void this.store.reactivateRoute(route.id, route.terminalId, pane.paneId);
+      if (this.store.reactivateRoute(route.id, route.terminalId, pane.paneId)) changed = true;
     }
+    return changed;
+  }
+
+  /**
+   * Binds one ended identity to a live pane whose terminal is new.
+   * The recorded pane id and occupant must match, and the recorded terminal
+   * must no longer be live. A pane label is not evidence. Returns whether a
+   * route moved.
+   */
+  private reconnectEndedPanes(panes: readonly PaneInfo[]): boolean {
+    const ended: EndedAgent[] = [];
+    for (const participant of this.store.staleRoutedParticipants()) {
+      if (
+        participant.kind !== "agent" ||
+        participant.paneId === null ||
+        participant.occupantAgent === null ||
+        participant.terminalId === null
+      ) continue;
+      ended.push({
+        id: participant.id,
+        handle: participant.handle,
+        paneId: participant.paneId,
+        occupantAgent: participant.occupantAgent,
+        terminalId: participant.terminalId,
+      });
+    }
+    const claims: ReconnectPane[] = [];
+    for (const pane of panes) {
+      if (pane.agent === null || this.store.findActiveAgentByTerminal(pane.terminalId) !== null) continue;
+      claims.push({
+        paneId: pane.paneId,
+        terminalId: pane.terminalId,
+        agent: pane.agent,
+      });
+    }
+    const liveTerminalIds = new Set(panes.map((pane) => pane.terminalId));
+    let changed = false;
+    for (const binding of planPaneReconnects(ended, claims, liveTerminalIds)) {
+      if (this.store.adoptEndedPane(
+        binding.participantId, binding.terminalId, binding.paneId, binding.occupantAgent,
+      )) {
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * The ended identity a human can reconnect, when automatic bind did not run.
+   * The pane label does not hide the identity that last used this pane id.
+   */
+  private previousIdentity(pane: PaneInfo, participant: { handle: string } | null): EndedIdentity {
+    if (participant !== null || pane.agent === null) return { kind: "none" };
+    return this.store.endedIdentityForPane(pane.paneId, pane.agent);
   }
 
 }

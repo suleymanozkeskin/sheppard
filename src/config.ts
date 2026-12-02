@@ -38,6 +38,8 @@ export const TERMINAL_HEADER = "x-msgr-terminal-id";
 export const PANE_HEADER = "x-msgr-pane-id";
 export const OCCUPANT_HEADER = "x-msgr-occupant";
 export const HERDR_SOCKET_HEADER = "x-msgr-herdr-socket-path";
+/** The handle a local-control caller claims. It is evidence for a stale pane, not a credential. */
+export const HANDLE_HEADER = "x-msgr-handle";
 
 export interface HarnessConfig {
   name: string;

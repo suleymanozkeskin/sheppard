@@ -268,6 +268,7 @@ describe("holds", () => {
           paneId: "w1:p1",
           agent: "claude",
           agentStatus: "working",
+          agentSession: { kind: "not-reported" },
           focused: true,
         },
       ];
@@ -294,6 +295,7 @@ describe("holds", () => {
           paneId: "w1:p1",
           agent: "claude",
           agentStatus: "working",
+          agentSession: { kind: "not-reported" },
           focused: true,
         },
       ];
@@ -436,7 +438,14 @@ describe("definitive failures", () => {
 
   test("marks the route stale when another kind of agent took the pane", async () => {
     const { store, herdr, notifier, alice } = twoAgents();
-    herdr.panes = [{ terminalId: "term_bob", paneId: "w1:p1", agent: "codex", agentStatus: "idle", focused: false }];
+    herdr.panes = [{
+      terminalId: "term_bob",
+      paneId: "w1:p1",
+      agent: "codex",
+      agentStatus: "idle",
+      agentSession: { kind: "not-reported" },
+      focused: false,
+    }];
     send(store, alice, "backend", "one");
 
     const outcome = await notifier.tick();
@@ -454,6 +463,7 @@ describe("definitive failures", () => {
       paneId: "w1:p2",
       agent: "claude",
       agentStatus: "idle",
+      agentSession: { kind: "not-reported" },
       focused: false,
     }];
     send(store, alice, "backend", "one");
@@ -843,6 +853,7 @@ describe("route healing", () => {
       paneId: "w1:p1-renumbered",
       agent: "claude",
       agentStatus: "idle",
+      agentSession: { kind: "not-reported" },
       focused: false,
     }];
     send(store, alice, "backend", "one");
@@ -869,6 +880,7 @@ describe("route healing", () => {
       paneId: "w1:p1",
       agent: "claude",
       agentStatus: "idle",
+      agentSession: { kind: "not-reported" },
       focused: false,
     }];
     send(store, alice, "backend", "one");
@@ -889,6 +901,7 @@ describe("route healing", () => {
       paneId: "w1:p1-renumbered",
       agent: "codex",
       agentStatus: "idle",
+      agentSession: { kind: "not-reported" },
       focused: false,
     }];
     send(store, alice, "backend", "one");
@@ -912,6 +925,7 @@ describe("route healing", () => {
       paneId: "w1:p1-renumbered",
       agent: "claude",
       agentStatus: "idle",
+      agentSession: { kind: "not-reported" },
       focused: false,
     }];
 

@@ -134,9 +134,16 @@ route to the durable terminal. This must finish without an action from the
 agent. The participant must then be available to staffing and channel controls.
 
 Topology discovery is read-only. It reports occupied panes and reconciles known
-stale routes. It never provisions participants, writes token files, joins
-channels, or prompts agents. The human can select `Connect to chat` for an
-occupied agent pane. This action provisions a participant and binds it to the
+stale routes. One stale identity binds to a live pane when its recorded pane id
+is that pane, the occupant agent kind matches, the recorded terminal is no
+longer live, and no active identity holds the new terminal. A recorded harness
+session can bind the one stale identity whose exact mapping names the session
+the pane reports. Two matches bind neither. A pane label is not evidence.
+Topology never provisions participants, writes token files, joins channels, or
+prompts agents. An agent command can bind that same pane-id identity when it
+presents the local control credential, the pane headers, and that exact handle.
+The human can select `Connect to chat` for an occupied agent pane that has no
+single ended identity. This action provisions a participant and binds it to the
 current durable terminal without prompting or restarting the agent.
 
 The token is process state. It must not appear in command arguments, prompt

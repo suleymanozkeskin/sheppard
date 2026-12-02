@@ -197,6 +197,7 @@ export const resumeStateSchema = v.variant("kind", [
   v.object({ kind: v.literal("resumable"), harness: v.string(), sessionId: v.string(), launcher: resumeLauncherSchema }),
   v.object({ kind: v.literal("no-session") }),
   v.object({ kind: v.literal("no-launcher"), harness: v.string() }),
+  v.object({ kind: v.literal("no-workspace") }),
   v.object({ kind: v.literal("unsupported"), harness: nullableString }),
 ])
 

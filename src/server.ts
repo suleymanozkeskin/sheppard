@@ -21,6 +21,8 @@ import {
   type ModelConfig,
   type RoleConfig,
   type ServerConfig,
+  HANDLE_HEADER,
+  HERDR_SOCKET_HEADER,
   HOST,
   loadConfig,
   msgrAccessArgv,
@@ -38,9 +40,11 @@ import {
   handleTaken,
   herdrCallFailed,
   herdrNotConfigured,
+  herdrSessionMismatch,
   notAMember,
   notFound,
   operatorOnly,
+  unauthorized,
   remoteAccessOff,
   validationFailed,
 } from "./errors";
@@ -49,6 +53,7 @@ import {
   admit,
   authenticate,
   canonicalHostRedirect,
+  routeFromHeaders,
   corsHeaders,
   errorResponse,
   jsonResponse,
@@ -77,6 +82,8 @@ import {
 import { acquireHubLock } from "./lock";
 import { Notifier } from "./notifier";
 import { KeepAwakeWatcher } from "./keep-awake";
+import { recordReportedSession } from "./recorded-session";
+import { routeStatusReport } from "./route-status";
 import { SessionRecorder } from "./session-recorder";
 import { type ResumableHarness, matchLauncher, resumableHarness, resumeArgv } from "./resume";
 import {
@@ -580,6 +587,7 @@ function ensureTopology(hub: Hub): HerdrTopology | null {
     herdr: hub.herdr,
     store: hub.store,
     onChange: (snapshot) => broadcaster.publish(snapshot),
+    onRoutesChanged: () => publishMetadata(hub, "participants"),
   });
   return hub.topology;
 }
@@ -1118,7 +1126,7 @@ async function agentDetail(hub: Hub, handle: string, headers: Headers): Promise<
     pane,
     recentMessageIds: hub.store.recentMessageIds(participant.id),
     channels: hub.store.agentChannels(participant.id),
-    resume: resumeStateFor(hub, participant),
+    resume: resumeStateFor(hub, participant, openWorkspaceIdsFrom(hub, topology)),
   };
   return jsonResponse(detail, 200, headers);
 }
@@ -3796,8 +3804,21 @@ function redeemPairingCode(
 
 // ------------------------------------------------------------------- resume
 
+/**
+ * Workspace ids a resume can target.
+ * Null means the hub cannot see Herdr, so a closed workspace is not claimed.
+ */
+function openWorkspaceIdsFrom(hub: Hub, snapshot: HerdrTopologySnapshot): ReadonlySet<string> | null {
+  if (hub.herdr === undefined || snapshot.workspaces.length === 0) return null;
+  return new Set(snapshot.workspaces.map((workspace) => workspace.id));
+}
+
 /** Whether an identity can continue its harness session. Reads the store only. */
-function resumeStateFor(hub: Hub, participant: Participant): ResumeState {
+function resumeStateFor(
+  hub: Hub,
+  participant: Participant,
+  openWorkspaceIds: ReadonlySet<string> | null,
+): ResumeState {
   switch (participant.routeState) {
     case "active":
       return { kind: "connected" };
@@ -3822,16 +3843,35 @@ function resumeStateFor(hub: Hub, participant: Participant): ResumeState {
     case "recorded":
     case "matched":
     case "choose":
-      return { kind: "resumable", harness, sessionId: session.sessionId, launcher };
+      return resumableOrClosed(hub, participant, session, harness, launcher, openWorkspaceIds);
   }
 }
 
-/** Every active agent identity whose route ended and whose session can resume. */
-function resumableAgents(hub: Hub): Array<{ handle: string; resume: ResumeState }> {
+/** A session whose workspace is closed cannot start again in that workspace. */
+function resumableOrClosed(
+  hub: Hub,
+  participant: Participant,
+  session: Extract<RecordedSession, { kind: "recorded" }>,
+  harness: string,
+  launcher: ResumeLauncher,
+  openWorkspaceIds: ReadonlySet<string> | null,
+): ResumeState {
+  const resumable: ResumeState = { kind: "resumable", harness, sessionId: session.sessionId, launcher };
+  if (openWorkspaceIds === null) return resumable;
+  const workspaceId = resumeWorkspaceId(hub, participant, session.terminalId);
+  if (workspaceId !== null && openWorkspaceIds.has(workspaceId)) return resumable;
+  return { kind: "no-workspace" };
+}
+
+/** Every agent identity whose route ended, whose session can resume, and whose workspace is open. */
+function resumableAgents(
+  hub: Hub,
+  openWorkspaceIds: ReadonlySet<string> | null,
+): Array<{ handle: string; resume: ResumeState }> {
   return hub.store
     .staleRoutedParticipants()
     .filter((participant) => participant.kind === "agent" && !participant.deactivated)
-    .map((participant) => ({ handle: participant.handle, resume: resumeStateFor(hub, participant) }))
+    .map((participant) => ({ handle: participant.handle, resume: resumeStateFor(hub, participant, openWorkspaceIds) }))
     .filter((agent) => agent.resume.kind === "resumable");
 }
 
@@ -3878,7 +3918,8 @@ async function resumeAgent(hub: Hub, handle: string, body: JsonValue, headers: H
   if (participant === null || participant.kind !== "agent" || participant.deactivated) {
     return errorResponse(notFound("Agent"), headers);
   }
-  const state = resumeStateFor(hub, participant);
+  const openWorkspaceIds = openWorkspaceIdsFrom(hub, await currentTopology(hub));
+  const state = resumeStateFor(hub, participant, openWorkspaceIds);
   const session = hub.store.recordedSessionFor(participant.id);
   if (state.kind !== "resumable" || session.kind !== "recorded") {
     return errorResponse(validationFailed("handle", `cannot resume: ${state.kind}`), headers);
@@ -4005,13 +4046,60 @@ function requestChannel(hub: Hub, request: Request): RequestChannel {
 }
 
 function callerOf(hub: Hub, request: Request): ReturnType<typeof authenticate> {
-  return authenticate(
+  const result = authenticate(
     request,
     hub.store,
     hub.config.herdrSocketPath,
     presentsLocalControl(hub, request),
     requestChannel(hub, request),
+    liveTerminalIds(hub),
   );
+  if (result.isOk()) recordSessionForCaller(hub, result.value);
+  return result;
+}
+
+function liveTerminalIds(hub: Hub): ReadonlySet<string> | null {
+  const panes = hub.topology?.livePanes();
+  if (panes === undefined) return null;
+  return new Set(panes.map((pane) => pane.terminalId));
+}
+
+function recordSessionForCaller(hub: Hub, participant: Participant): void {
+  if (participant.kind !== "agent" || participant.terminalId === null) return;
+  const pane = hub.topology?.livePanes().find((candidate) => candidate.terminalId === participant.terminalId);
+  if (pane === undefined) return;
+  recordReportedSession(hub.store, pane);
+}
+
+/**
+ * Reports the caller's stored route, including a stale route.
+ * The local control credential is required. This does not bind the route.
+ */
+function routeStatus(hub: Hub, request: Request, headers: Headers): Response {
+  if (requestChannel(hub, request).kind !== "local" || !presentsLocalControl(hub, request)) {
+    return errorResponse(unauthorized(), headers);
+  }
+  const route = routeFromHeaders(request);
+  if (route.isErr()) return errorResponse(route.error, headers);
+  if (route.value !== null) {
+    const socket = request.headers.get(HERDR_SOCKET_HEADER);
+    if (hub.config.herdrSocketPath === null || socket !== hub.config.herdrSocketPath) {
+      return errorResponse(herdrSessionMismatch(), headers);
+    }
+  }
+  const requested = requestedHandle(request);
+  if (requested.kind === "invalid") return errorResponse(requested.error, headers);
+  return jsonResponse(routeStatusReport(hub.store, route.value, requested.handle), 200, headers);
+}
+
+function requestedHandle(
+  request: Request,
+): { kind: "absent"; handle: null } | { kind: "named"; handle: string } | { kind: "invalid"; error: ValidationFailed } {
+  const header = request.headers.get(HANDLE_HEADER);
+  if (header === null) return { kind: "absent", handle: null };
+  const valid = validName(header, HANDLE_HEADER);
+  if (valid.isErr()) return { kind: "invalid", error: valid.error };
+  return { kind: "named", handle: valid.value };
 }
 
 /** The local-control credential is a loopback capability; a remote request never presents it. */
@@ -4101,6 +4189,8 @@ export function createFetchHandler(hub: Hub): (request: Request) => Promise<Resp
         return requireAuth(hub, request, headers, (caller) =>
           jsonResponse({ handle: caller.handle, kind: caller.kind }, 200, headers),
         );
+      case "GET /api/route-status":
+        return routeStatus(hub, request, headers);
       case "GET /api/meta":
         return jsonResponse({ name: "sheppard", version: hub.config.applicationVersion ?? SHEPPARD_VERSION }, 200, headers);
       case "POST /api/agents":
@@ -4108,9 +4198,10 @@ export function createFetchHandler(hub: Hub): (request: Request) => Promise<Resp
       case "GET /api/agents/:handle":
         return agentDetail(hub, param, headers);
       case "GET /api/resumable-agents":
-        return requireHuman(hub, request, headers, "list resumable agents", () =>
-          jsonResponse({ agents: resumableAgents(hub) }, 200, headers),
-        );
+        return requireHumanAsync(hub, request, headers, "list resumable agents", async () => {
+          const snapshot = await currentTopology(hub);
+          return jsonResponse({ agents: resumableAgents(hub, openWorkspaceIdsFrom(hub, snapshot)) }, 200, headers);
+        });
       case "POST /api/agents/:handle/resume":
         return requireHumanAsync(hub, request, headers, "resume agents", () =>
           resumeAgent(hub, param, body, headers),
@@ -4429,6 +4520,7 @@ export function startHub(config: ServerConfig = loadConfig()): Result<RunningHub
           herdr,
           store: hub.store,
           onChange: (snapshot) => herdrBroadcaster.publish(snapshot),
+          onRoutesChanged: () => publishMetadata(hub, "participants"),
         });
 
   // Push needs a herdr instance to inject through; without one the hub still

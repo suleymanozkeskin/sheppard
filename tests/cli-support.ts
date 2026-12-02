@@ -37,6 +37,7 @@ export interface CliHarness {
     argv: readonly string[],
     options?: {
       token?: string;
+      handle?: string;
       herdr?: HerdrPort | null;
       herdrSocketPath?: string;
       launch?: CliDeps["launch"];
@@ -99,6 +100,7 @@ export function startCliHub(options: HarnessOptions = {}): CliHarness {
       const env: CliEnvironment = {
         MSGR_URL: url,
         MSGR_TOKEN: runOptions.token,
+        MSGR_HANDLE: runOptions.handle,
         HERDR_SOCKET_PATH: runOptions.herdrSocketPath,
       };
 

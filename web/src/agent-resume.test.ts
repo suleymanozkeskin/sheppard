@@ -23,6 +23,7 @@ describe("resumeNote", () => {
 
   it("explains every state without a Resume button", () => {
     expect(resumeNote({ kind: "no-session" }).kind).toBe("hint")
+    expect(resumeNote({ kind: "no-workspace" })).toMatchObject({ kind: "hint", text: "The workspace for this session is closed." })
     expect(resumeNote({ kind: "no-launcher", harness: "pi" })).toMatchObject({ kind: "hint", text: expect.stringContaining("pi launcher") })
     expect(resumeNote({ kind: "unsupported", harness: null })).toMatchObject({ kind: "hint", text: expect.stringContaining("unknown") })
     expect(resumeNote({ kind: "unsupported", harness: "amp" })).toMatchObject({ kind: "hint", text: "amp cannot resume a session by id." })

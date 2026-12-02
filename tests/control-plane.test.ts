@@ -692,6 +692,7 @@ describe("herdr control plane", () => {
       terminalId: "term-spawned-2",
       agent: "claude",
       agentStatus: "unknown",
+      agentSession: { kind: "not-reported" },
       focused: false,
       label: "worker",
       workspaceId: "w1",
@@ -921,6 +922,7 @@ describe("herdr control plane", () => {
       terminalId: "term-spawned-2",
       agent: "claude",
       agentStatus: "unknown",
+      agentSession: { kind: "not-reported" },
       focused: false,
       label: "worker",
       workspaceId: "w1",
@@ -1688,7 +1690,7 @@ describe("connecting an existing agent pane", () => {
     expect(hub.hub.store.findById(worker.id)).toMatchObject({ terminalId: "term-1", routeState: "active" });
   });
 
-  test("topology ends a route whose terminal is gone and offers it to the same pane", async () => {
+  test("topology binds an identity whose pane is still occupied after its terminal ends", async () => {
     const hub = testHub();
     const herdr = hostingHerdr();
     const worker = hub.hub.store.createAgent("worker").unwrap().participant;
@@ -1697,9 +1699,13 @@ describe("connecting an existing agent pane", () => {
     const topology = new HerdrTopology({ herdr, store: hub.hub.store, onChange: () => undefined });
     await topology.refresh();
 
-    expect(hub.hub.store.findById(worker.id)?.routeState).toBe("stale");
+    expect(hub.hub.store.findById(worker.id)).toMatchObject({
+      routeState: "active",
+      terminalId: "term-1",
+      paneId: "w1:p1",
+    });
     const pane = topology.snapshot().workspaces[0]?.panes[0];
-    expect(pane).toMatchObject({ participant: null, previousIdentity: { kind: "ended", handle: "worker" } });
+    expect(pane).toMatchObject({ participant: "worker", previousIdentity: { kind: "none" } });
   });
 
   test("refuses to displace the active owner with a named stale identity", async () => {

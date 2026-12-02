@@ -140,7 +140,7 @@ describe("stale route reconciliation", () => {
     const { herdr, store } = fixture();
     staleRouted(store, "ranger");
     herdr.withPane({
-      paneId: "w1:p1",
+      paneId: "w1:p8",
       terminalId: "term-someone-else",
       workspaceId: "w1",
       agent: "claude",
@@ -214,6 +214,121 @@ describe("stale route reconciliation", () => {
 
     expect(store.findByHandle("quiet")?.routeState).toBe("active");
     expect(store.findByHandle("quiet")?.lastSeenAt ?? null).toBe(before);
+    expect(herdr.prompts).toHaveLength(0);
+  });
+
+  test("binds one ended identity when its pane is live and the terminal is new", async () => {
+    const { herdr, store } = fixture();
+    staleRouted(store, "scout");
+    const before = store.findByHandle("scout")?.lastSeenAt ?? null;
+    herdr.withPane({
+      paneId: "w1:p1",
+      terminalId: "term-new",
+      workspaceId: "w1",
+      agent: "claude",
+      agentStatus: "working",
+    });
+    const topology = new HerdrTopology({ herdr, store, onChange: () => undefined });
+
+    await topology.refresh();
+
+    expect(store.findByHandle("scout")).toMatchObject({
+      routeState: "active",
+      terminalId: "term-new",
+      paneId: "w1:p1",
+    });
+    expect(store.findByHandle("scout")?.lastSeenAt ?? null).toBe(before);
+    expect(topology.snapshot().workspaces[0]?.panes[0]).toMatchObject({
+      participant: "scout",
+      previousIdentity: { kind: "none" },
+    });
+    expect(herdr.prompts).toHaveLength(0);
+  });
+
+  test("binds the pane-id identity when the pane label names a different handle", async () => {
+    const { herdr, store } = fixture();
+    staleRouted(store, "horsies-lead");
+    const lead = store.createAgent("lead").unwrap().participant;
+    store.bindRoute(lead.id, { terminalId: "term-lead", paneId: "w9:p1", occupantAgent: "claude" });
+    store.markRouteStale(lead.id);
+    herdr.withPane({
+      paneId: "w1:p1",
+      terminalId: "term-new",
+      workspaceId: "w1",
+      label: "lead",
+      agent: "claude",
+      agentStatus: "working",
+    });
+    const topology = new HerdrTopology({ herdr, store, onChange: () => undefined });
+
+    await topology.refresh();
+
+    expect(store.findByHandle("horsies-lead")).toMatchObject({
+      routeState: "active",
+      terminalId: "term-new",
+      paneId: "w1:p1",
+    });
+    expect(store.findByHandle("lead")?.routeState).toBe("stale");
+    expect(topology.snapshot().workspaces[0]?.panes[0]?.participant).toBe("horsies-lead");
+  });
+
+  test("binds the pane-id identity when the label is not a handle", async () => {
+    const { herdr, store } = fixture();
+    staleRouted(store, "horsies-lead");
+    herdr.withPane({
+      paneId: "w1:p1",
+      terminalId: "term-new",
+      workspaceId: "w1",
+      label: "contracts-lead",
+      agent: "claude",
+      agentStatus: "working",
+    });
+    const topology = new HerdrTopology({ herdr, store, onChange: () => undefined });
+
+    await topology.refresh();
+
+    expect(store.findByHandle("horsies-lead")).toMatchObject({
+      routeState: "active",
+      terminalId: "term-new",
+      paneId: "w1:p1",
+    });
+    expect(topology.snapshot().workspaces[0]?.panes[0]).toMatchObject({
+      participant: "horsies-lead",
+      previousIdentity: { kind: "none" },
+    });
+  });
+
+  test("moves a stale identity to the pane that reports its recorded session", async () => {
+    const { herdr, store } = fixture();
+    const id = staleRouted(store, "horsies-lead");
+    const before = store.lastSeenAt(id);
+    store.saveSessionMapping({
+      terminal_id: "term-horsies-lead",
+      harness: "claude",
+      session_id: "sess-1",
+      session_path: "/tmp/sess-1.jsonl",
+      confidence: "exact",
+      cwd: "/work",
+    });
+    herdr.withPane({
+      paneId: "w9:p2",
+      terminalId: "term-new",
+      workspaceId: "w1",
+      agent: "claude",
+      agentStatus: "working",
+      agentSession: { kind: "reported", agent: "claude", reference: { kind: "id", id: "sess-1" } },
+    });
+    const topology = new HerdrTopology({ herdr, store, onChange: () => undefined });
+
+    await topology.refresh();
+
+    expect(store.findByHandle("horsies-lead")).toMatchObject({
+      routeState: "active",
+      terminalId: "term-new",
+      paneId: "w9:p2",
+    });
+    expect(store.findSessionMapping("term-new")).toMatchObject({ session_id: "sess-1", confidence: "exact" });
+    expect(store.lastSeenAt(id)).toBe(before);
     expect(herdr.prompts).toHaveLength(0);
   });
 
